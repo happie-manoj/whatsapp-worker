@@ -137,7 +137,12 @@ async function callMainAppIncoming(payload) {
 
 async function handleIncomingMessage(msg) {
   const remoteJid = msg?.key?.remoteJid || '';
-  if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@g.us')) {
+  if (
+    !remoteJid ||
+    remoteJid === 'status@broadcast' ||
+    remoteJid.endsWith('@g.us') ||
+    remoteJid.endsWith('@newsletter')
+  ) {
     return;
   }
 
@@ -148,6 +153,7 @@ async function handleIncomingMessage(msg) {
   }
 
   const msgId = msg?.key?.id || '';
+  const text = extractMessageText(msg).trim();
 
   // Distinguish manual human replies on phone vs our own AI bot messages
   if (msg.key.fromMe) {
@@ -157,15 +163,24 @@ async function handleIncomingMessage(msg) {
     const pauseUntil = Date.now() + humanPauseMinutes * 60 * 1000;
     humanPausedUntil.set(remoteJid, pauseUntil);
     state.pausedChatsCount = humanPausedUntil.size;
+    const phone = jidToPhone(remoteJid);
     pushActivity({
       type: 'human_takeover',
-      phone: jidToPhone(remoteJid),
+      phone,
       note: `Manual reply detected; AI paused for ${humanPauseMinutes}m`,
     });
+    if (text) {
+      callMainAppIncoming({
+        event: 'manual_reply',
+        phone,
+        pushName: '',
+        messageText: text,
+        jid: remoteJid,
+      }).catch(() => {});
+    }
     return;
   }
 
-  const text = extractMessageText(msg).trim();
   if (!text) return;
 
   const pauseExpiry = humanPausedUntil.get(remoteJid) || 0;
