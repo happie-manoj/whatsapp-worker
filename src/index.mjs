@@ -89,6 +89,18 @@ function extractMessageText(msg) {
   if (m.viewOnceMessage?.message) {
     return extractMessageText({ message: m.viewOnceMessage.message });
   }
+  if (m.viewOnceMessageV2?.message) {
+    return extractMessageText({ message: m.viewOnceMessageV2.message });
+  }
+  if (m.viewOnceMessageV2Extension?.message) {
+    return extractMessageText({ message: m.viewOnceMessageV2Extension.message });
+  }
+  if (m.documentWithCaptionMessage?.message) {
+    return extractMessageText({ message: m.documentWithCaptionMessage.message });
+  }
+  if (m.editedMessage?.message) {
+    return extractMessageText({ message: m.editedMessage.message });
+  }
   return '';
 }
 
@@ -104,6 +116,23 @@ function formatToJid(rawPhoneOrJid) {
 
 function jidToPhone(jid) {
   return String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+}
+
+async function resolvePhoneForKey(key) {
+  const primary = key?.remoteJid || '';
+  const alt = key?.remoteJidAlt || '';
+  if (alt && !alt.endsWith('@lid')) {
+    return jidToPhone(alt);
+  }
+  if (primary.endsWith('@lid') && activeSocket?.signalRepository?.lidMapping?.getPNForLID) {
+    try {
+      const pnJid = await activeSocket.signalRepository.lidMapping.getPNForLID(primary);
+      if (pnJid) return jidToPhone(pnJid);
+    } catch {
+      // fallback below
+    }
+  }
+  return jidToPhone(primary);
 }
 
 async function callMainAppIncoming(payload) {
@@ -146,14 +175,16 @@ async function handleIncomingMessage(msg) {
     return;
   }
 
-  // Ignore old history messages synced on reconnect
-  const msgTsSec = Number(msg.messageTimestamp || 0);
+  // Ignore old history messages synced on reconnect (handles Long objects in Baileys v7)
+  const rawTs = msg.messageTimestamp;
+  const msgTsSec = Number(typeof rawTs?.toNumber === 'function' ? rawTs.toNumber() : rawTs || 0);
   if (msgTsSec > 0 && Date.now() / 1000 - msgTsSec > 120) {
     return;
   }
 
   const msgId = msg?.key?.id || '';
   const text = extractMessageText(msg).trim();
+  const phone = await resolvePhoneForKey(msg?.key);
 
   // Distinguish manual human replies on phone vs our own AI bot messages
   if (msg.key.fromMe) {
@@ -163,20 +194,21 @@ async function handleIncomingMessage(msg) {
     const pauseUntil = Date.now() + humanPauseMinutes * 60 * 1000;
     humanPausedUntil.set(remoteJid, pauseUntil);
     state.pausedChatsCount = humanPausedUntil.size;
-    const phone = jidToPhone(remoteJid);
     pushActivity({
       type: 'human_takeover',
       phone,
       note: `Manual reply detected; AI paused for ${humanPauseMinutes}m`,
     });
-    if (text) {
+    if (text && phone) {
       callMainAppIncoming({
         event: 'manual_reply',
         phone,
         pushName: '',
         messageText: text,
         jid: remoteJid,
-      }).catch(() => {});
+      }).catch((err) => {
+        pushActivity({ type: 'error', phone, note: `Manual sync error: ${err?.message || 'failed'}` });
+      });
     }
     return;
   }
@@ -187,7 +219,7 @@ async function handleIncomingMessage(msg) {
   if (pauseExpiry > Date.now()) {
     pushActivity({
       type: 'skipped_human_paused',
-      phone: jidToPhone(remoteJid),
+      phone,
       text: text.slice(0, 120),
     });
     return;
@@ -198,7 +230,6 @@ async function handleIncomingMessage(msg) {
   if (Date.now() - prevAt < 2000) return;
   lastInboundAt.set(remoteJid, Date.now());
 
-  const phone = jidToPhone(remoteJid);
   const pushName = String(msg.pushName || '').trim();
 
   pushActivity({
