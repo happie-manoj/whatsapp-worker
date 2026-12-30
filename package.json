@@ -1,0 +1,20 @@
+{
+  "name": "sattikulambu-whatsapp-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lightweight Railway QR-based WhatsApp reply worker for Satti Kulambu using Baileys with HMAC-SHA256 authentication",
+  "type": "module",
+  "main": "src/index.mjs",
+  "scripts": {
+    "start": "node src/index.mjs",
+    "check": "node --check src/index.mjs && node --check src/security.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.3.1",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4"
+  }
+}
