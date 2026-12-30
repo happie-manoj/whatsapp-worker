@@ -135,6 +135,40 @@ async function resolvePhoneForKey(key) {
   return jidToPhone(primary);
 }
 
+async function loadAttachmentBuffer(attUrl, hintMimetype) {
+  const MAX_BYTES = 15 * 1024 * 1024;
+  if (attUrl.startsWith('data:')) {
+    const match = attUrl.match(/^data:([^;]+);base64,(.+)$/);
+    if (!match) {
+      throw new Error('Malformed data URL attachment');
+    }
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length > MAX_BYTES) {
+      throw new Error('Attachment exceeds 15 MB limit');
+    }
+    return {
+      buffer,
+      mimetype: match[1] || hintMimetype || 'application/octet-stream',
+    };
+  }
+
+  const res = await fetch(attUrl, { redirect: 'follow' });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} fetching attachment`);
+  }
+  const arrayBuf = await res.arrayBuffer();
+  if (arrayBuf.byteLength > MAX_BYTES) {
+    throw new Error('Attachment exceeds 15 MB limit');
+  }
+  return {
+    buffer: Buffer.from(arrayBuf),
+    mimetype:
+      hintMimetype ||
+      res.headers.get('content-type')?.split(';')[0]?.trim() ||
+      'application/octet-stream',
+  };
+}
+
 async function callMainAppIncoming(payload) {
   if (!MAIN_APP_URL) {
     logger.warn('MAIN_APP_URL is not configured; cannot forward incoming chat to AI brain.');
@@ -260,7 +294,8 @@ async function handleIncomingMessage(msg) {
     }
 
     const replyText = String(aiResponse.replyText || '').trim();
-    if (!replyText || !activeSocket || state.status !== 'connected') {
+    const attachments = Array.isArray(aiResponse.attachments) ? aiResponse.attachments : [];
+    if ((!replyText && attachments.length === 0) || !activeSocket || state.status !== 'connected') {
       return;
     }
 
@@ -270,16 +305,57 @@ async function handleIncomingMessage(msg) {
     await new Promise((r) => setTimeout(r, delayMs));
     await activeSocket.sendPresenceUpdate('paused', remoteJid).catch(() => {});
 
-    const sent = await activeSocket.sendMessage(remoteJid, { text: replyText });
-    if (sent?.key?.id) {
-      botSentIds.set(sent.key.id, Date.now() + 10 * 60 * 1000);
+    if (replyText) {
+      const sent = await activeSocket.sendMessage(remoteJid, { text: replyText });
+      if (sent?.key?.id) {
+        botSentIds.set(sent.key.id, Date.now() + 10 * 60 * 1000);
+      }
+
+      pushActivity({
+        type: 'bot_reply',
+        phone,
+        text: replyText.slice(0, 160),
+      });
     }
 
-    pushActivity({
-      type: 'bot_reply',
-      phone,
-      text: replyText.slice(0, 160),
-    });
+    for (const att of attachments) {
+      const attUrl = String(att?.url || '').trim();
+      if (!attUrl) continue;
+      try {
+        const { buffer, mimetype } = await loadAttachmentBuffer(attUrl, att?.mimetype);
+        if (!buffer || buffer.length === 0) continue;
+
+        let sentAtt = null;
+        if (att?.type === 'image') {
+          sentAtt = await activeSocket.sendMessage(remoteJid, {
+            image: buffer,
+            mimetype: mimetype || 'image/jpeg',
+          });
+        } else {
+          sentAtt = await activeSocket.sendMessage(remoteJid, {
+            document: buffer,
+            mimetype: mimetype || 'application/pdf',
+            fileName: String(att?.fileName || 'Satti-Kulambu-Document.pdf'),
+          });
+        }
+
+        if (sentAtt?.key?.id) {
+          botSentIds.set(sentAtt.key.id, Date.now() + 10 * 60 * 1000);
+        }
+
+        pushActivity({
+          type: 'bot_attachment',
+          phone,
+          text: `${att?.type === 'image' ? 'Image' : 'PDF'}: ${att?.fileName || attUrl}`,
+        });
+      } catch (attErr) {
+        pushActivity({
+          type: 'error',
+          phone,
+          text: `Attachment send failed (${att?.fileName || attUrl}): ${attErr?.message || String(attErr)}`,
+        });
+      }
+    }
   } catch (err) {
     logger.error({ err, phone }, 'Failed handling incoming WhatsApp message');
     state.lastError = err?.message || 'AI reply processing error';
