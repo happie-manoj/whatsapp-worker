@@ -70,6 +70,35 @@ function cleanupMaps() {
 }
 setInterval(cleanupMaps, 30 * 1000).unref();
 
+function unwrapMessage(msg) {
+  const m = msg?.message;
+  if (!m) return null;
+  if (m.ephemeralMessage?.message) return unwrapMessage({ message: m.ephemeralMessage.message });
+  if (m.viewOnceMessage?.message) return unwrapMessage({ message: m.viewOnceMessage.message });
+  if (m.viewOnceMessageV2?.message) return unwrapMessage({ message: m.viewOnceMessageV2.message });
+  if (m.viewOnceMessageV2Extension?.message) {
+    return unwrapMessage({ message: m.viewOnceMessageV2Extension.message });
+  }
+  if (m.editedMessage?.message) return unwrapMessage({ message: m.editedMessage.message });
+  return m;
+}
+
+function extractMessageLocation(msg) {
+  const m = unwrapMessage(msg);
+  if (!m) return null;
+  const loc = m.locationMessage || m.liveLocationMessage;
+  if (!loc) return null;
+  const lat = Number(loc.degreesLatitude);
+  const lng = Number(loc.degreesLongitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return {
+    latitude: lat,
+    longitude: lng,
+    name: String(loc.name || '').trim(),
+    address: String(loc.address || '').trim(),
+  };
+}
+
 function extractMessageText(msg) {
   const m = msg?.message;
   if (!m) return '';
@@ -217,7 +246,15 @@ async function handleIncomingMessage(msg) {
   }
 
   const msgId = msg?.key?.id || '';
-  const text = extractMessageText(msg).trim();
+  const rawText = extractMessageText(msg).trim();
+  const location = extractMessageLocation(msg);
+  const text =
+    rawText ||
+    (location
+      ? `Shared location: ${
+          location.name || location.address || `${location.latitude}, ${location.longitude}`
+        }`
+      : '');
   const phone = await resolvePhoneForKey(msg?.key);
 
   // Distinguish manual human replies on phone vs our own AI bot messages
@@ -279,6 +316,7 @@ async function handleIncomingMessage(msg) {
       pushName,
       messageText: text,
       jid: remoteJid,
+      ...(location ? { location } : {}),
     });
 
     if (!aiResponse) return;
@@ -354,6 +392,31 @@ async function handleIncomingMessage(msg) {
           phone,
           text: `Attachment send failed (${att?.fileName || attUrl}): ${attErr?.message || String(attErr)}`,
         });
+      }
+    }
+
+    if (aiResponse.adminAlert?.to && aiResponse.adminAlert?.text) {
+      const adminJid = formatToJid(aiResponse.adminAlert.to);
+      if (adminJid && adminJid !== remoteJid && !adminJid.endsWith('@g.us')) {
+        try {
+          const sentAlert = await activeSocket.sendMessage(adminJid, {
+            text: String(aiResponse.adminAlert.text),
+          });
+          if (sentAlert?.key?.id) {
+            botSentIds.set(sentAlert.key.id, Date.now() + 10 * 60 * 1000);
+          }
+          pushActivity({
+            type: 'admin_handover_alert',
+            phone,
+            note: `Sent handover alert to Admin (${aiResponse.adminAlert.to})`,
+          });
+        } catch (alertErr) {
+          pushActivity({
+            type: 'error',
+            phone,
+            note: `Admin alert failed: ${alertErr?.message || String(alertErr)}`,
+          });
+        }
       }
     }
   } catch (err) {
